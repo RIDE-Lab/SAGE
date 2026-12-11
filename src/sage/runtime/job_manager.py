@@ -53,21 +53,40 @@ class JobRecord:
                 self.completed_at = time.time()
 
     def get_status(self) -> dict[str, Any]:
+        # A handle probe is external code: never let it hold up a failure transition.
+        for _ in range(2):
+            with self._status_lock:
+                handle = self.handle
+                if self.status == "failed" or handle is None:
+                    return self._status_snapshot(running=False)
+            running = bool(handle.is_running)
+            with self._status_lock:
+                if self.status == "failed" or self.handle is None:
+                    return self._status_snapshot(running=False)
+                if self.handle is handle:
+                    return self._status_snapshot(running=running)
+        # Two rebindings exhaust the probe budget; retain the current logical state.
         with self._status_lock:
-            return {
-                "success": self.status != "failed",
-                "uuid": self.uuid,
-                "status": self.status,
-                "env_name": self.env_name,
-                "pipeline_size": self.pipeline_size,
-                "autostop": self.autostop,
-                "created_at": self.created_at,
-                "started_at": self.started_at,
-                "completed_at": self.completed_at,
-                "error": self.error,
-                "running": bool(self.handle.is_running) if self.handle is not None else False,
-                "node_stop_signals": list(self.node_stop_signals),
-            }
+            return self._status_snapshot(
+                running=self.handle is not None and self.status == "running"
+            )
+
+    def _status_snapshot(self, *, running: bool) -> dict[str, Any]:
+        """Build a snapshot while the caller holds _status_lock."""
+        return {
+            "success": self.status != "failed",
+            "uuid": self.uuid,
+            "status": self.status,
+            "env_name": self.env_name,
+            "pipeline_size": self.pipeline_size,
+            "autostop": self.autostop,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "error": self.error,
+            "running": running,
+            "node_stop_signals": list(self.node_stop_signals),
+        }
 
 
 class JobManager:
@@ -110,11 +129,11 @@ class JobManager:
             autostop=autostop,
             compiled_graph=compiled_graph,
         )
-        compiled_graph._on_stream_failure = record.mark_failed
-        record.started_at = time.time()
         self.jobs[job_uuid] = record
 
         try:
+            compiled_graph._on_stream_failure = record.mark_failed
+            record.started_at = time.time()
             result = compiled_graph.submit(autostop=autostop)
             if autostop:
                 record.mark_running(None)
@@ -137,10 +156,11 @@ class JobManager:
         if record.handle is not None and record.handle.is_running:
             record.handle.stop()
         record.mark_stopped()
+        status = record.get_status()
         return {
             "uuid": env_uuid,
-            "status": record.status,
-            "message": "Job failed" if record.status == "failed" else "Job stopped successfully",
+            "status": status["status"],
+            "message": "Job failed" if status["status"] == "failed" else "Job stopped successfully",
         }
 
     def get_job_status(self, env_uuid: str) -> dict[str, Any]:
