@@ -35,6 +35,8 @@ class JobRecord:
             self.completed_at = self.started_at
 
     def mark_stopped(self) -> None:
+        if self.status in {"stopped", "failed"}:
+            return
         self.status = "stopped"
         self.completed_at = time.time()
 
@@ -100,20 +102,19 @@ class JobManager:
             autostop=autostop,
             compiled_graph=compiled_graph,
         )
+        record.mark_running(compiled_graph._prepare_execution_handle(autostop))
         self.jobs[job_uuid] = record
 
         try:
-            result = compiled_graph.submit(autostop=autostop)
+            compiled_graph.submit(autostop=autostop)
             if autostop:
-                record.mark_running(None)
-            else:
-                record.mark_running(result)
+                record.mark_stopped()
             return job_uuid
         except Exception as exc:
             record.mark_failed(exc)
             raise
 
-    def pause_job(self, env_uuid: str) -> dict[str, Any]:
+    def pause_job(self, env_uuid: str, timeout: float = 30.0) -> dict[str, Any]:
         record = self.jobs.get(env_uuid)
         if record is None:
             return {
@@ -123,12 +124,18 @@ class JobManager:
             }
 
         if record.handle is not None and record.handle.is_running:
-            record.handle.stop()
-        record.mark_stopped()
+            record.status = "stopping"
+            record.handle.stop(timeout=timeout)
+        if record.handle is None or not record.handle.is_running:
+            record.mark_stopped()
         return {
             "uuid": env_uuid,
-            "status": "stopped",
-            "message": "Job stopped successfully",
+            "status": record.status,
+            "message": (
+                "Cancellation requested; in-flight execution is still stopping"
+                if record.status == "stopping"
+                else "Job stopped successfully"
+            ),
         }
 
     def get_job_status(self, env_uuid: str) -> dict[str, Any]:
@@ -143,7 +150,7 @@ class JobManager:
         if (
             record.handle is not None
             and not record.handle.is_running
-            and record.status == "running"
+            and record.status in {"running", "stopping"}
         ):
             record.mark_stopped()
         return record.get_status()
@@ -181,7 +188,13 @@ class JobManager:
                     "status": "running",
                     "message": "Job is still running. Pass force=True to stop and delete it.",
                 }
-            record.handle.stop()
+            self.pause_job(env_uuid)
+            if record.handle.is_running:
+                return {
+                    "uuid": env_uuid,
+                    "status": "stopping",
+                    "message": "Job is still stopping; its execution handle has been retained.",
+                }
         record.mark_stopped()
         self.deleted_jobs[env_uuid] = record.get_status()
         del self.jobs[env_uuid]
