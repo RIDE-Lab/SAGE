@@ -59,13 +59,22 @@ class JobRecord:
             self.completed_at = time.time()
 
     def get_status(self) -> dict[str, Any]:
+        # Observe handles outside the record lock, then validate their identity.
+        for _ in range(2):
+            with self._lock:
+                handle = self.handle
+            running = handle is not None and bool(handle.is_running)
+            with self._lock:
+                if self.handle is not handle:
+                    continue
+                if not running and self.status in {"running", "stopping"}:
+                    self._mark_stopped_locked()
+                return self._get_status_locked(running)
+        # Repeated rebinding must not spin or certify completion of an unobserved handle.
         with self._lock:
-            return self._get_status_locked()
+            return self._get_status_locked(self.handle is not None)
 
-    def _get_status_locked(self) -> dict[str, Any]:
-        running = bool(self.handle.is_running) if self.handle is not None else False
-        if not running and self.status in {"running", "stopping"}:
-            self._mark_stopped_locked()
+    def _get_status_locked(self, running: bool) -> dict[str, Any]:
         return {
             "success": self.status != "failed",
             "uuid": self.uuid,
@@ -101,9 +110,14 @@ class JobManager:
             if self._initialized:
                 return
             self._initialized = True
+            self._jobs_lock = threading.Lock()
             self.jobs: dict[str, JobRecord] = {}
             self.deleted_jobs: dict[str, dict[str, Any]] = {}
             self.logger = CustomLogger(name="JobManager")
+
+    def _get_job_record(self, env_uuid: str) -> JobRecord | None:
+        with self._jobs_lock:
+            return self.jobs.get(env_uuid)
 
     def submit_job(self, env: Any, autostop: bool = False) -> str:
         job_uuid = str(uuid.uuid4())
@@ -121,7 +135,8 @@ class JobManager:
         )
         record.mark_running(handle)
         # Publish a cancellable record before exposing its ID or entering compilation.
-        self.jobs[job_uuid] = record
+        with self._jobs_lock:
+            self.jobs[job_uuid] = record
         env.uuid = job_uuid
         env.env_uuid = job_uuid
         env.jobmanager_host = "local"
@@ -148,7 +163,7 @@ class JobManager:
             handle._submission_done.set()
 
     def pause_job(self, env_uuid: str, timeout: float = 30.0) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self._get_job_record(env_uuid)
         if record is None:
             return {
                 "uuid": env_uuid,
@@ -161,13 +176,12 @@ class JobManager:
         running = handle is not None and handle.is_running
         with record._lock:
             # Liveness observation may race with failure; recheck under the lock.
-            if running and record.status not in {"failed", "stopped"}:
+            if record.handle is handle and running and record.status not in {"failed", "stopped"}:
                 record.status = "stopping"
-        if running:
+        if handle is not None and running:
             # Waiting must not block failure publication or status readers.
             handle.stop(timeout=timeout)
-        with record._lock:
-            snapshot = record._get_status_locked()
+        snapshot = record.get_status()
         return {
             "uuid": env_uuid,
             "status": snapshot["status"],
@@ -183,7 +197,7 @@ class JobManager:
         }
 
     def get_job_status(self, env_uuid: str) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self._get_job_record(env_uuid)
         if record is None:
             return {
                 "success": False,
@@ -194,7 +208,7 @@ class JobManager:
         return record.get_status()
 
     def receive_node_stop_signal(self, env_uuid: str, node_name: str) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self._get_job_record(env_uuid)
         if record is None:
             return {
                 "uuid": env_uuid,
@@ -210,10 +224,12 @@ class JobManager:
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        return [record.get_status() for record in list(self.jobs.values())]
+        with self._jobs_lock:
+            records = list(self.jobs.values())
+        return [record.get_status() for record in records]
 
     def delete_job(self, env_uuid: str, force: bool = False) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self._get_job_record(env_uuid)
         if record is None:
             return {
                 "uuid": env_uuid,
@@ -235,8 +251,16 @@ class JobManager:
                     "message": "Job is still stopping; its execution handle has been retained.",
                 }
         record.mark_stopped()
-        self.deleted_jobs[env_uuid] = record.get_status()
-        del self.jobs[env_uuid]
+        snapshot = record.get_status()
+        with self._jobs_lock:
+            if self.jobs.get(env_uuid) is not record:
+                return {
+                    "uuid": env_uuid,
+                    "status": "not_found",
+                    "message": f"Job with UUID {env_uuid} not found",
+                }
+            self.jobs.pop(env_uuid)
+            self.deleted_jobs[env_uuid] = snapshot
         return {
             "uuid": env_uuid,
             "status": "deleted",
@@ -254,15 +278,19 @@ class JobManager:
         return self.continue_job(env_uuid)
 
     def health_check(self) -> dict[str, Any]:
+        with self._jobs_lock:
+            jobs_count = len(self.jobs)
         return {
             "status": "healthy",
             "timestamp": time.time(),
-            "jobs_count": len(self.jobs),
+            "jobs_count": jobs_count,
             "mode": "in-process",
         }
 
     def cleanup_all_jobs(self) -> dict[str, Any]:
-        for env_uuid in list(self.jobs):
+        with self._jobs_lock:
+            job_ids = list(self.jobs)
+        for env_uuid in job_ids:
             self.delete_job(env_uuid, force=True)
         return {"status": "success", "message": "All jobs cleaned up"}
 

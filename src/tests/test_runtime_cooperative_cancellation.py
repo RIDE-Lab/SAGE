@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event, Lock, Thread
+from threading import Barrier, Event, Lock, Thread, local
 
 import pytest
 
@@ -574,3 +574,154 @@ def test_concurrent_pause_status_and_failure_have_consistent_snapshots():
         assert manager.get_job_status(record.uuid)["status"] == "failed"
     finally:
         manager.jobs.pop(record.uuid, None)
+
+
+def test_blocked_status_observation_does_not_block_failure_publication():
+    entered, release, marked = Event(), Event(), Event()
+
+    class Handle:
+        @property
+        def is_running(self):
+            entered.set()
+            assert release.wait(3)
+            return True
+
+    record = JobRecord("status-observation", "status-observation", 1, True)
+    record.mark_running(Handle())
+
+    def fail():
+        assert entered.wait(2)
+        record.mark_failed("boom")
+        marked.set()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        failure = executor.submit(fail)
+        snapshot = executor.submit(record.get_status)
+        try:
+            assert entered.wait(2)
+            progressed = marked.wait(0.2)
+        finally:
+            release.set()
+        result = snapshot.result(timeout=3)
+        failure.result(timeout=3)
+    assert progressed, "Handle observation held the record lock"
+    assert result["status"] == "failed"
+    assert result["error"] == "boom"
+    assert result["success"] is False
+    assert result["completed_at"] is not None
+
+
+def test_concurrent_delete_removes_and_archives_exactly_once(monkeypatch):
+    manager = JobManager()
+    record = JobRecord("concurrent-delete", "concurrent-delete", 1, True)
+    record.mark_stopped()
+    expected = record.get_status()
+    original = record.get_status
+    barrier, state = Barrier(2), local()
+
+    def snapshot():
+        if not getattr(state, "seen", False):
+            state.seen = True
+            barrier.wait(timeout=3)
+        return original()
+
+    class CountingArchive(dict):
+        writes = 0
+
+        def __setitem__(self, key, value):
+            if key == record.uuid:
+                self.writes += 1
+            super().__setitem__(key, value)
+
+    archive = CountingArchive(manager.deleted_jobs)
+    monkeypatch.setattr(manager, "deleted_jobs", archive)
+    monkeypatch.setattr(record, "get_status", snapshot)
+    manager.jobs[record.uuid] = record
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(manager.delete_job, record.uuid) for _ in range(2)]
+            results = [future.result(timeout=5) for future in futures]
+        assert sorted(result["status"] for result in results) == ["deleted", "not_found"]
+        assert record.uuid not in manager.jobs
+        assert archive.writes == 1
+        assert archive[record.uuid] == expected
+    finally:
+        manager.jobs.pop(record.uuid, None)
+
+
+def test_status_reobserves_a_rebound_handle_before_marking_stopped():
+    record = JobRecord("rebound-status", "rebound-status", 1, True)
+
+    class LiveHandle:
+        is_running = True
+
+    replacement = LiveHandle()
+
+    class PreviousHandle:
+        @property
+        def is_running(self):
+            record.mark_running(replacement)
+            return False
+
+    record.mark_running(PreviousHandle())
+    snapshot = record.get_status()
+    assert record.handle is replacement
+    assert snapshot["running"] is True
+    assert snapshot["status"] == "running"
+    assert snapshot["completed_at"] is None
+
+
+def test_repeated_handle_rebinding_has_a_bounded_conservative_snapshot():
+    record = JobRecord("changing-status", "changing-status", 1, True)
+    observations = []
+
+    class ChangingHandle:
+        @property
+        def is_running(self):
+            observations.append(self)
+            record.mark_running(ChangingHandle())
+            return False
+
+    record.mark_running(ChangingHandle())
+    snapshot = record.get_status()
+    assert len(observations) == 2
+    assert snapshot["status"] == "running"
+    assert snapshot["running"] is True
+    assert snapshot["completed_at"] is None
+
+
+def test_manager_calls_handles_outside_both_lifecycle_locks():
+    manager = JobManager()
+    record = JobRecord("lifecycle-locks", "lifecycle-locks", 1, True)
+
+    class Handle:
+        active = True
+
+        @property
+        def is_running(self):
+            assert not record._lock.locked()
+            assert not manager._jobs_lock.locked()
+            return self.active
+
+        def stop(self, timeout=30.0):
+            assert not record._lock.locked()
+            assert not manager._jobs_lock.locked()
+            self.active = False
+
+    record.mark_running(Handle())
+    with manager._jobs_lock:
+        manager.jobs[record.uuid] = record
+    try:
+        assert record.get_status()["running"] is True
+        assert manager.get_job_status(record.uuid)["running"] is True
+        assert any(snapshot["uuid"] == record.uuid for snapshot in manager.list_jobs())
+        assert manager.receive_node_stop_signal(record.uuid, "source")["status"] == "success"
+        assert manager.delete_job(record.uuid, force=True)["status"] == "deleted"
+        with manager._jobs_lock:
+            archived = manager.deleted_jobs[record.uuid]
+        assert archived["status"] == "stopped"
+        assert archived["node_stop_signals"] == ["source"]
+    finally:
+        with manager._jobs_lock:
+            manager.jobs.pop(record.uuid, None)
+            manager.deleted_jobs.pop(record.uuid, None)
