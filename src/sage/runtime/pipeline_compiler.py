@@ -336,11 +336,19 @@ class _StreamingFlowHandle:
         self._stop_event = stop_event
         self._batch = batch
         self._submission_done = threading.Event()
+        self._submission_thread = threading.current_thread()
 
     def stop(self, timeout: float = 30.0) -> None:
         self._stop_event.set()
         # Operators may request their own cancellation; never join the caller.
-        if threading.current_thread() in self._threads or _is_current_local_call(self._stop_event):
+        if (
+            threading.current_thread() in self._threads
+            or (
+                threading.current_thread() is self._submission_thread
+                and not self._submission_done.is_set()
+            )
+            or _is_current_local_call(self._stop_event)
+        ):
             return
 
         deadline = time.monotonic() + timeout
@@ -699,6 +707,8 @@ class CompiledActorGraph:
     def submit(self, autostop: bool = False) -> Any:
         handle = self._prepare_execution_handle(autostop)
         try:
+            if self._stop_event.is_set():
+                return None if autostop else handle
             if autostop:
                 return self._submit_batch()
             return self._submit_streaming()
@@ -906,7 +916,13 @@ class CompiledActorGraph:
 
 
 class PipelineCompiler:
-    def compile(self, pipeline: list[Any], adapter: Any) -> CompiledActorGraph:
+    def compile(
+        self,
+        pipeline: list[Any],
+        adapter: Any,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CompiledActorGraph:
         if not pipeline:
             raise ValueError(
                 "PipelineCompiler.compile() received an empty pipeline. "
@@ -928,7 +944,8 @@ class PipelineCompiler:
 
         actor_handles: list[Any] = []
         stage_ops: list[tuple[str, Any]] = []
-        stop_event = threading.Event()
+        if stop_event is None:
+            stop_event = threading.Event()
         downstream_edges: dict[str, list[tuple[Any, int]]] = {t.basename: [] for t in pipeline}
 
         for downstream in pipeline:
@@ -937,6 +954,8 @@ class PipelineCompiler:
                 downstream_edges.setdefault(upstream.basename, []).append((downstream, input_index))
 
         for t in proc_transformations:
+            if stop_event.is_set():
+                break
             wrapper_cls, op_type, method_name = _classify(t)
             if not _uses_legacy_linear_wrapper(t):
                 logger.debug(

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Lock, Thread
+from threading import Barrier, Event, Lock, Thread
 
 import pytest
 
-from sage.foundation import BaseCoMapFunction, MapFunction, SourceFunction
+from sage.foundation import BaseCoMapFunction, MapFunction, SinkFunction, SourceFunction
 from sage.runtime import LocalEnvironment
+from sage.runtime.job_manager import JobManager, JobRecord
+from sage.runtime.pipeline_compiler import PipelineCompiler
 from sage.stream._runtime_kernel_types import StopSignal
 
 
@@ -338,3 +340,237 @@ def test_cancel_during_stream_startup_prevents_source_execution(env, monkeypatch
         _join_execution(env, thread)
     assert errors == executed == []
     assert env.jobmanager.get_job_status(env.env_uuid)["status"] == "stopped"
+
+
+@pytest.mark.parametrize("autostop", [True, False], ids=["batch", "stream"])
+@pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["request", "wait"])
+def test_stop_during_compile_is_retained_and_waits_for_startup(env, monkeypatch, autostop, timeout):
+    entered, release, returned = Event(), Event(), Event()
+    seen, stop_errors, constructed = [], [], []
+    original = PipelineCompiler.compile
+
+    def blocked_compile(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    class TrackedSink(SinkFunction):
+        def __init__(self):
+            super().__init__()
+            constructed.append("sink")
+
+        def execute(self, item):
+            seen.append(item)
+
+    monkeypatch.setattr(PipelineCompiler, "compile", blocked_compile)
+    env.from_batch([1]).sink(TrackedSink)
+    submitter, errors = _start_submit(env, autostop)
+    stopper = None
+    try:
+        assert entered.wait(3)
+        record = env.jobmanager.jobs.get(env.env_uuid)
+        assert record is not None
+        handle = record.handle
+        assert handle is not None
+
+        def stop():
+            try:
+                env.stop(timeout=timeout)
+            except Exception as exc:
+                stop_errors.append(exc)
+            finally:
+                returned.set()
+
+        stopper = Thread(target=stop, daemon=True)
+        stopper.start()
+        assert handle._stop_event.wait(2)
+        if timeout == 0:
+            assert returned.wait(2)
+        else:
+            assert not returned.wait(0.03)
+        status = env.jobmanager.get_job_status(env.env_uuid)
+        assert status["status"] == "stopping"
+        assert status["running"] is True
+        assert status["completed_at"] is None
+    finally:
+        release.set()
+        submitter.join(3)
+        if stopper is not None:
+            stopper.join(3)
+            assert not stopper.is_alive()
+    assert not submitter.is_alive()
+    assert returned.is_set()
+    assert errors == stop_errors == seen == constructed == []
+    record = env.jobmanager.jobs[env.env_uuid]
+    assert record.handle is handle
+    assert record.compiled_graph._stop_event is handle._stop_event
+    assert handle._submission_done.is_set()
+    assert not handle.is_running
+    assert env.jobmanager.get_job_status(env.env_uuid)["status"] == "stopped"
+
+
+@pytest.mark.parametrize("autostop", [True, False], ids=["batch", "stream"])
+@pytest.mark.parametrize("cancel_first", [False, True], ids=["failure", "cancel-then-failure"])
+def test_compile_failure_settles_startup_and_is_not_overwritten(
+    env, monkeypatch, autostop, cancel_first
+):
+    entered, release = Event(), Event()
+
+    def fail_compile(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        raise ValueError("compile failed")
+
+    monkeypatch.setattr(PipelineCompiler, "compile", fail_compile)
+    env.from_batch([1]).sink(lambda item: pytest.fail("Compilation failure reached sink"))
+    submitter, errors = _start_submit(env, autostop)
+    try:
+        assert entered.wait(3)
+        record = env.jobmanager.jobs.get(env.env_uuid)
+        assert record is not None
+        if cancel_first:
+            env.stop(timeout=0)
+            assert record.handle._stop_event.is_set()
+    finally:
+        release.set()
+        submitter.join(3)
+    assert not submitter.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], ValueError)
+    before = env.jobmanager.get_job_status(env.env_uuid)
+    assert before["status"] == "failed"
+    assert before["success"] is False
+    assert before["error"] == "compile failed"
+    assert before["completed_at"] is not None
+    assert before["running"] is False
+    assert record.handle._submission_done.is_set()
+    env.stop(timeout=5)
+    record.mark_stopped()
+    record.mark_failed("later failure")
+    assert env.jobmanager.get_job_status(env.env_uuid) == before
+
+
+def test_pause_rechecks_failure_after_reading_handle_liveness():
+    entered, release = Event(), Event()
+
+    class Handle:
+        first = True
+
+        @property
+        def is_running(self):
+            if self.first:
+                self.first = False
+                entered.set()
+                assert release.wait(5)
+                return True
+            return False
+
+        def stop(self, timeout=30.0):
+            pass
+
+    manager = JobManager()
+    record = JobRecord("failure-before-stop", "failure-race", 1, True, None)
+    record.mark_running(Handle())
+    manager.jobs[record.uuid] = record
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            paused = executor.submit(manager.pause_job, record.uuid, 0)
+            try:
+                assert entered.wait(3)
+                record.mark_failed("operator failed")
+                failed_at = record.get_status()["completed_at"]
+            finally:
+                release.set()
+            paused.result(timeout=3)
+        status = manager.get_job_status(record.uuid)
+        assert status["status"] == "failed"
+        assert status["error"] == "operator failed"
+        assert status["completed_at"] == failed_at
+    finally:
+        release.set()
+        manager.jobs.pop(record.uuid, None)
+
+
+def test_pause_waits_outside_record_lock_and_preserves_failure():
+    entered, release = Event(), Event()
+
+    class Handle:
+        is_running = True
+
+        def stop(self, timeout=30.0):
+            entered.set()
+            assert release.wait(5)
+            self.is_running = False
+
+    manager = JobManager()
+    record = JobRecord("failure-during-stop", "failure-race", 1, True, None)
+    record.mark_running(Handle())
+    manager.jobs[record.uuid] = record
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            paused = executor.submit(manager.pause_job, record.uuid, 5)
+            try:
+                assert entered.wait(3)
+                record.mark_failed("in-flight failure")
+                before = manager.get_job_status(record.uuid)
+                assert before["status"] == "failed"
+                assert before["running"] is True
+            finally:
+                release.set()
+            assert paused.result(timeout=3)["status"] == "failed"
+        after = manager.get_job_status(record.uuid)
+        assert after["status"] == "failed"
+        assert after["error"] == before["error"] == "in-flight failure"
+        assert after["completed_at"] == before["completed_at"]
+        assert after["running"] is False
+    finally:
+        release.set()
+        manager.jobs.pop(record.uuid, None)
+
+
+def test_concurrent_pause_status_and_failure_have_consistent_snapshots():
+    class Handle:
+        is_running = True
+
+        def stop(self, timeout=30.0):
+            pass
+
+    manager = JobManager()
+    record = JobRecord("concurrent-lifecycle", "concurrent-lifecycle", 1, True, None)
+    record.mark_running(Handle())
+    manager.jobs[record.uuid] = record
+    barrier = Barrier(7)
+
+    def run(operation):
+        barrier.wait(timeout=5)
+        snapshots = []
+        for _ in range(200):
+            if operation == "stop":
+                manager.pause_job(record.uuid, timeout=0)
+            elif operation.startswith("failure"):
+                record.mark_failed(operation)
+            snapshots.append(manager.get_job_status(record.uuid))
+        return snapshots
+
+    try:
+        with ThreadPoolExecutor(max_workers=7) as executor:
+            futures = [
+                executor.submit(run, operation)
+                for operation in ["stop", "stop", "stop", "read", "read", "failure-a", "failure-b"]
+            ]
+            snapshots = [snapshot for future in futures for snapshot in future.result(timeout=10)]
+        failures = []
+        for snapshot in snapshots:
+            if snapshot["status"] == "failed":
+                assert snapshot["success"] is False
+                assert snapshot["error"] in {"failure-a", "failure-b"}
+                assert snapshot["completed_at"] is not None
+                failures.append((snapshot["error"], snapshot["completed_at"]))
+            else:
+                assert snapshot["status"] in {"running", "stopping"}
+                assert snapshot["success"] is True
+                assert snapshot["error"] is None
+                assert snapshot["completed_at"] is None
+        assert failures and len(set(failures)) == 1
+        assert manager.get_job_status(record.uuid)["status"] == "failed"
+    finally:
+        manager.jobs.pop(record.uuid, None)

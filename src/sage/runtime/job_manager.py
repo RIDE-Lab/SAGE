@@ -18,7 +18,7 @@ class JobRecord:
     env_name: str
     pipeline_size: int
     autostop: bool
-    compiled_graph: CompiledActorGraph
+    compiled_graph: CompiledActorGraph | None = None
     status: str = "created"
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
@@ -26,26 +26,46 @@ class JobRecord:
     handle: _StreamingFlowHandle | None = None
     error: str | None = None
     node_stop_signals: list[str] = field(default_factory=list)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def mark_running(self, handle: _StreamingFlowHandle | None = None) -> None:
-        self.started_at = time.time()
-        self.handle = handle
-        self.status = "running" if handle is not None else "stopped"
-        if handle is None:
-            self.completed_at = self.started_at
+        with self._lock:
+            if self.status in {"failed", "stopped"}:
+                return
+            self.started_at = time.time()
+            self.handle = handle
+            self.status = "running" if handle is not None else "stopped"
+            if handle is None:
+                self.completed_at = self.started_at
 
     def mark_stopped(self) -> None:
+        with self._lock:
+            self._mark_stopped_locked()
+
+    def _mark_stopped_locked(self) -> None:
         if self.status in {"stopped", "failed"}:
             return
         self.status = "stopped"
         self.completed_at = time.time()
 
     def mark_failed(self, error: Exception | str) -> None:
-        self.status = "failed"
-        self.error = str(error)
-        self.completed_at = time.time()
+        with self._lock:
+            if self.status == "failed":
+                return
+            self.status = "failed"
+            self.error = str(error)
+            self.completed_at = time.time()
 
     def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self._get_status_locked()
+
+    def _get_status_locked(self) -> dict[str, Any]:
+        running = bool(self.handle.is_running) if self.handle is not None else False
+        if not running and self.status in {"running", "stopping"}:
+            self._mark_stopped_locked()
         return {
             "success": self.status != "failed",
             "uuid": self.uuid,
@@ -57,7 +77,7 @@ class JobRecord:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "error": self.error,
-            "running": bool(self.handle.is_running) if self.handle is not None else False,
+            "running": running,
             "node_stop_signals": list(self.node_stop_signals),
         }
 
@@ -87,32 +107,45 @@ class JobManager:
 
     def submit_job(self, env: Any, autostop: bool = False) -> str:
         job_uuid = str(uuid.uuid4())
-        env.uuid = job_uuid
-        env.env_uuid = job_uuid
-        env.jobmanager_host = "local"
-        env.jobmanager_port = 0
-
-        compiler = PipelineCompiler()
-        adapter = get_local_runtime_backend()
-        compiled_graph = compiler.compile(env.pipeline, adapter)
+        stop_event = threading.Event()
+        handle = _StreamingFlowHandle(
+            threading.current_thread() if autostop else [],
+            stop_event=stop_event,
+            batch=autostop,
+        )
         record = JobRecord(
             uuid=job_uuid,
             env_name=env.name,
             pipeline_size=len(env.pipeline),
             autostop=autostop,
-            compiled_graph=compiled_graph,
         )
-        record.mark_running(compiled_graph._prepare_execution_handle(autostop))
+        record.mark_running(handle)
+        # Publish a cancellable record before exposing its ID or entering compilation.
         self.jobs[job_uuid] = record
+        env.uuid = job_uuid
+        env.env_uuid = job_uuid
+        env.jobmanager_host = "local"
+        env.jobmanager_port = 0
 
         try:
+            compiler = PipelineCompiler()
+            adapter = get_local_runtime_backend()
+            compiled_graph = compiler.compile(env.pipeline, adapter, stop_event=stop_event)
+            with record._lock:
+                record.compiled_graph = compiled_graph
+                compiled_graph._execution_handle = record.handle
+                if record.status == "failed":
+                    stop_event.set()
             compiled_graph.submit(autostop=autostop)
-            if autostop:
+            if autostop or not handle.is_running:
                 record.mark_stopped()
             return job_uuid
         except Exception as exc:
             record.mark_failed(exc)
             raise
+        finally:
+            # Also settle startup when compilation fails before graph.submit's finally.
+            handle._submission_done.set()
 
     def pause_job(self, env_uuid: str, timeout: float = 30.0) -> dict[str, Any]:
         record = self.jobs.get(env_uuid)
@@ -123,18 +156,29 @@ class JobManager:
                 "message": f"Job with UUID {env_uuid} not found",
             }
 
-        if record.handle is not None and record.handle.is_running:
-            record.status = "stopping"
-            record.handle.stop(timeout=timeout)
-        if record.handle is None or not record.handle.is_running:
-            record.mark_stopped()
+        with record._lock:
+            handle = record.handle
+        running = handle is not None and handle.is_running
+        with record._lock:
+            # Liveness observation may race with failure; recheck under the lock.
+            if running and record.status not in {"failed", "stopped"}:
+                record.status = "stopping"
+        if running:
+            # Waiting must not block failure publication or status readers.
+            handle.stop(timeout=timeout)
+        with record._lock:
+            snapshot = record._get_status_locked()
         return {
             "uuid": env_uuid,
-            "status": record.status,
+            "status": snapshot["status"],
             "message": (
                 "Cancellation requested; in-flight execution is still stopping"
-                if record.status == "stopping"
-                else "Job stopped successfully"
+                if snapshot["status"] == "stopping"
+                else (
+                    "Job failed; failure state has been preserved"
+                    if snapshot["status"] == "failed"
+                    else "Job stopped successfully"
+                )
             ),
         }
 
@@ -147,12 +191,6 @@ class JobManager:
                 "status": "not_found",
                 "message": f"Job with UUID {env_uuid} not found",
             }
-        if (
-            record.handle is not None
-            and not record.handle.is_running
-            and record.status in {"running", "stopping"}
-        ):
-            record.mark_stopped()
         return record.get_status()
 
     def receive_node_stop_signal(self, env_uuid: str, node_name: str) -> dict[str, Any]:
@@ -163,7 +201,8 @@ class JobManager:
                 "status": "not_found",
                 "message": f"Job with UUID {env_uuid} not found",
             }
-        record.node_stop_signals.append(node_name)
+        with record._lock:
+            record.node_stop_signals.append(node_name)
         return {
             "uuid": env_uuid,
             "status": "success",
@@ -171,7 +210,7 @@ class JobManager:
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        return [record.get_status() for record in self.jobs.values()]
+        return [record.get_status() for record in list(self.jobs.values())]
 
     def delete_job(self, env_uuid: str, force: bool = False) -> dict[str, Any]:
         record = self.jobs.get(env_uuid)
@@ -181,7 +220,7 @@ class JobManager:
                 "status": "not_found",
                 "message": f"Job with UUID {env_uuid} not found",
             }
-        if record.handle is not None and record.handle.is_running:
+        if record.get_status()["running"]:
             if not force:
                 return {
                     "uuid": env_uuid,
@@ -189,7 +228,7 @@ class JobManager:
                     "message": "Job is still running. Pass force=True to stop and delete it.",
                 }
             self.pause_job(env_uuid)
-            if record.handle.is_running:
+            if record.get_status()["running"]:
                 return {
                     "uuid": env_uuid,
                     "status": "stopping",
