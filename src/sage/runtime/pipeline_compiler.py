@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -367,6 +368,9 @@ class CompiledActorGraph:
     _finalized: bool = field(default=False, init=False, repr=False)
     _closed_sources: set[str] = field(default_factory=set, init=False, repr=False)
     _replica_round_robin: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _on_stream_failure: Callable[[Exception], None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def _start_worker_runtime(self) -> None:
         """Legacy compatibility hook retained for tests guarding the actor-stage path."""
@@ -568,12 +572,16 @@ class CompiledActorGraph:
         source_transformation: Any,
         item: Any,
         instances: dict[str, Any],
+        *,
+        stop_event: threading.Event | None = None,
     ) -> None:
         queue: deque[tuple[Any, Packet]] = deque()
         source_packet = Packet(payload=item)
         self._enqueue_downstreams(queue, source_transformation, source_packet)
 
         while queue:
+            if stop_event is not None and stop_event.is_set():
+                break
             transformation, packet = queue.popleft()
             self._process_packet(transformation, packet, instances, queue)
 
@@ -824,8 +832,15 @@ class CompiledActorGraph:
                     time.sleep(getattr(transformation, "delay", 0.01))
                     continue
                 with self._dispatch_lock:
-                    self._dispatch_from_source(transformation, item, instances)
-        except Exception:
+                    if stop_event.is_set():
+                        break
+                    self._dispatch_from_source(
+                        transformation, item, instances, stop_event=stop_event
+                    )
+        except Exception as exc:
+            stop_event.set()
+            if self._on_stream_failure is not None:
+                self._on_stream_failure(exc)
             logger.exception(
                 "Source function '%s' raised an exception in streaming mode.",
                 transformation.function_class.__name__,

@@ -26,38 +26,48 @@ class JobRecord:
     handle: _StreamingFlowHandle | None = None
     error: str | None = None
     node_stop_signals: list[str] = field(default_factory=list)
+    _status_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
 
     def mark_running(self, handle: _StreamingFlowHandle | None = None) -> None:
-        self.started_at = time.time()
-        self.handle = handle
-        self.status = "running" if handle is not None else "stopped"
-        if handle is None:
-            self.completed_at = self.started_at
+        with self._status_lock:
+            if self.started_at is None:
+                self.started_at = time.time()
+            self.handle = handle
+            if self.status == "failed":
+                return
+            self.status = "running" if handle is not None else "stopped"
+            if handle is None:
+                self.completed_at = time.time()
 
     def mark_stopped(self) -> None:
-        self.status = "stopped"
-        self.completed_at = time.time()
+        with self._status_lock:
+            if self.status != "failed":
+                self.status = "stopped"
+                self.completed_at = time.time()
 
     def mark_failed(self, error: Exception | str) -> None:
-        self.status = "failed"
-        self.error = str(error)
-        self.completed_at = time.time()
+        with self._status_lock:
+            if self.status != "failed":
+                self.status = "failed"
+                self.error = str(error) or type(error).__name__
+                self.completed_at = time.time()
 
     def get_status(self) -> dict[str, Any]:
-        return {
-            "success": self.status != "failed",
-            "uuid": self.uuid,
-            "status": self.status,
-            "env_name": self.env_name,
-            "pipeline_size": self.pipeline_size,
-            "autostop": self.autostop,
-            "created_at": self.created_at,
-            "started_at": self.started_at,
-            "completed_at": self.completed_at,
-            "error": self.error,
-            "running": bool(self.handle.is_running) if self.handle is not None else False,
-            "node_stop_signals": list(self.node_stop_signals),
-        }
+        with self._status_lock:
+            return {
+                "success": self.status != "failed",
+                "uuid": self.uuid,
+                "status": self.status,
+                "env_name": self.env_name,
+                "pipeline_size": self.pipeline_size,
+                "autostop": self.autostop,
+                "created_at": self.created_at,
+                "started_at": self.started_at,
+                "completed_at": self.completed_at,
+                "error": self.error,
+                "running": bool(self.handle.is_running) if self.handle is not None else False,
+                "node_stop_signals": list(self.node_stop_signals),
+            }
 
 
 class JobManager:
@@ -100,6 +110,8 @@ class JobManager:
             autostop=autostop,
             compiled_graph=compiled_graph,
         )
+        compiled_graph._on_stream_failure = record.mark_failed
+        record.started_at = time.time()
         self.jobs[job_uuid] = record
 
         try:
@@ -127,8 +139,8 @@ class JobManager:
         record.mark_stopped()
         return {
             "uuid": env_uuid,
-            "status": "stopped",
-            "message": "Job stopped successfully",
+            "status": record.status,
+            "message": "Job failed" if record.status == "failed" else "Job stopped successfully",
         }
 
     def get_job_status(self, env_uuid: str) -> dict[str, Any]:
