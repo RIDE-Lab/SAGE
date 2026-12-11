@@ -9,6 +9,7 @@ from typing import Any
 
 from sage.foundation import CustomLogger
 
+from .actor_wrappers import _finalize_function
 from .backend_protocol import (
     ActorHandleProtocol,
     FlowRunHandleProtocol,
@@ -185,6 +186,10 @@ class _LocalActorHandle(ActorHandleProtocol):
     @property
     def replica_count(self) -> int:
         return len(self._targets)
+
+    def close(self) -> None:
+        for target in self._targets:
+            _finalize_function(getattr(target, "_fn", target))
 
 
 class _UnsupportedFlowHandle(FlowRunHandleProtocol):

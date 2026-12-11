@@ -18,7 +18,7 @@ class JobRecord:
     env_name: str
     pipeline_size: int
     autostop: bool
-    compiled_graph: CompiledActorGraph
+    compiled_graph: CompiledActorGraph | None
     status: str = "created"
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
@@ -81,6 +81,7 @@ class JobManager:
             self._initialized = True
             self.jobs: dict[str, JobRecord] = {}
             self.deleted_jobs: dict[str, dict[str, Any]] = {}
+            self.released_jobs: dict[str, dict[str, Any]] = {}
             self.logger = CustomLogger(name="JobManager")
 
     def submit_job(self, env: Any, autostop: bool = False) -> str:
@@ -134,6 +135,8 @@ class JobManager:
     def get_job_status(self, env_uuid: str) -> dict[str, Any]:
         record = self.jobs.get(env_uuid)
         if record is None:
+            if env_uuid in self.released_jobs:
+                return dict(self.released_jobs[env_uuid])
             return {
                 "success": False,
                 "uuid": env_uuid,
@@ -190,6 +193,23 @@ class JobManager:
             "status": "deleted",
             "message": "Job deleted successfully",
         }
+
+    def release_job(self, env_uuid: str) -> dict[str, Any]:
+        """Release a quiescent execution graph while retaining its status summary."""
+        record = self.jobs.get(env_uuid)
+        if record is None:
+            return {"uuid": env_uuid, "status": "not_found"}
+        graph = record.compiled_graph
+        if (graph is not None and graph._batch_running) or (
+            record.handle is not None and record.handle.is_running
+        ):
+            return {"uuid": env_uuid, "status": "running"}
+        status = self.get_job_status(env_uuid)
+        self.released_jobs[env_uuid] = status
+        record.handle = None
+        record.compiled_graph = None
+        del self.jobs[env_uuid]
+        return {"uuid": env_uuid, "status": "released"}
 
     def continue_job(self, env_uuid: str) -> dict[str, Any]:
         return {

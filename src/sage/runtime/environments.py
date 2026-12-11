@@ -115,17 +115,30 @@ class LocalEnvironment(BaseEnvironment):
 
         self.logger.info("Closing environment...")
         try:
-            response = self.jobmanager.pause_job(self.env_uuid)
-            if response.get("status") in {"success", "stopped"}:
-                self.logger.info("Environment closed successfully")
-            else:
-                self.logger.warning(f"Failed to close environment: {response.get('message')}")
-        except Exception as exc:  # noqa: BLE001
-            self.logger.error(f"Error closing environment: {exc}")
-        finally:
+            record = self.jobmanager.jobs.get(self.env_uuid)
+            if (
+                record is not None
+                and record.compiled_graph is not None
+                and record.compiled_graph._batch_running
+            ):
+                self.logger.warning("Batch is still running; retry close after it completes.")
+                return
+            status = self.jobmanager.get_job_status(self.env_uuid)
+            if status.get("status") == "running":
+                self.jobmanager.pause_job(self.env_uuid)
+            response = self.jobmanager.release_job(self.env_uuid)
+            if response.get("status") == "running":
+                self.logger.warning("Job is still running; retry close after it stops.")
+                return
+            if response.get("status") not in {"released", "not_found"}:
+                self.logger.warning(f"Failed to close environment: {response}")
+                return
             self.is_running = False
             self.env_uuid = None
             self.pipeline.clear()
+            self.logger.info("Environment closed successfully")
+        except Exception as exc:  # noqa: BLE001
+            self.logger.error(f"Error closing environment: {exc}")
 
 
 class FlowNetEnvironment(BaseEnvironment):
