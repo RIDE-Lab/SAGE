@@ -115,7 +115,7 @@ class LocalEnvironment(BaseEnvironment):
 
         self.logger.info("Closing environment...")
         try:
-            record = self.jobmanager.jobs.get(self.env_uuid)
+            record = self.jobmanager.get_job_record(self.env_uuid)
             if (
                 record is not None
                 and record.compiled_graph is not None

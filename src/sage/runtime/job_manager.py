@@ -79,6 +79,7 @@ class JobManager:
             if self._initialized:
                 return
             self._initialized = True
+            self._jobs_lock = threading.Lock()
             self.jobs: dict[str, JobRecord] = {}
             self.deleted_jobs: dict[str, dict[str, Any]] = {}
             self.released_jobs: dict[str, dict[str, Any]] = {}
@@ -101,7 +102,8 @@ class JobManager:
             autostop=autostop,
             compiled_graph=compiled_graph,
         )
-        self.jobs[job_uuid] = record
+        with self._jobs_lock:
+            self.jobs[job_uuid] = record
 
         try:
             result = compiled_graph.submit(autostop=autostop)
@@ -114,8 +116,13 @@ class JobManager:
             record.mark_failed(exc)
             raise
 
+    def get_job_record(self, env_uuid: str) -> JobRecord | None:
+        """Take a registry reference without holding its lock during record operations."""
+        with self._jobs_lock:
+            return self.jobs.get(env_uuid)
+
     def pause_job(self, env_uuid: str) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self.get_job_record(env_uuid)
         if record is None:
             return {
                 "uuid": env_uuid,
@@ -123,8 +130,9 @@ class JobManager:
                 "message": f"Job with UUID {env_uuid} not found",
             }
 
-        if record.handle is not None and record.handle.is_running:
-            record.handle.stop()
+        handle = record.handle
+        if handle is not None and handle.is_running:
+            handle.stop()
         record.mark_stopped()
         return {
             "uuid": env_uuid,
@@ -133,26 +141,25 @@ class JobManager:
         }
 
     def get_job_status(self, env_uuid: str) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        with self._jobs_lock:
+            record = self.jobs.get(env_uuid)
+            released = self.released_jobs.get(env_uuid)
+            if record is None and released is not None:
+                return dict(released)
         if record is None:
-            if env_uuid in self.released_jobs:
-                return dict(self.released_jobs[env_uuid])
             return {
                 "success": False,
                 "uuid": env_uuid,
                 "status": "not_found",
                 "message": f"Job with UUID {env_uuid} not found",
             }
-        if (
-            record.handle is not None
-            and not record.handle.is_running
-            and record.status == "running"
-        ):
+        handle = record.handle
+        if handle is not None and not handle.is_running and record.status == "running":
             record.mark_stopped()
         return record.get_status()
 
     def receive_node_stop_signal(self, env_uuid: str, node_name: str) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self.get_job_record(env_uuid)
         if record is None:
             return {
                 "uuid": env_uuid,
@@ -167,27 +174,37 @@ class JobManager:
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        return [record.get_status() for record in self.jobs.values()]
+        with self._jobs_lock:
+            records = list(self.jobs.values())
+        return [record.get_status() for record in records]
 
     def delete_job(self, env_uuid: str, force: bool = False) -> dict[str, Any]:
-        record = self.jobs.get(env_uuid)
+        record = self.get_job_record(env_uuid)
         if record is None:
             return {
                 "uuid": env_uuid,
                 "status": "not_found",
                 "message": f"Job with UUID {env_uuid} not found",
             }
-        if record.handle is not None and record.handle.is_running:
+        handle = record.handle
+        if handle is not None and handle.is_running:
             if not force:
                 return {
                     "uuid": env_uuid,
                     "status": "running",
                     "message": "Job is still running. Pass force=True to stop and delete it.",
                 }
-            record.handle.stop()
-        record.mark_stopped()
-        self.deleted_jobs[env_uuid] = record.get_status()
-        del self.jobs[env_uuid]
+            handle.stop()
+        if record.status != "stopped":
+            record.mark_stopped()
+        status = record.get_status()
+        with self._jobs_lock:
+            if self.jobs.get(env_uuid) is not record:
+                return {"uuid": env_uuid, "status": "not_found"}
+            self.jobs.pop(env_uuid)
+            self.deleted_jobs[env_uuid] = status
+            record.handle = None
+            record.compiled_graph = None
         return {
             "uuid": env_uuid,
             "status": "deleted",
@@ -196,19 +213,26 @@ class JobManager:
 
     def release_job(self, env_uuid: str) -> dict[str, Any]:
         """Release a quiescent execution graph while retaining its status summary."""
-        record = self.jobs.get(env_uuid)
+        record = self.get_job_record(env_uuid)
         if record is None:
             return {"uuid": env_uuid, "status": "not_found"}
         graph = record.compiled_graph
+        handle = record.handle
         if (graph is not None and graph._batch_running) or (
-            record.handle is not None and record.handle.is_running
+            handle is not None and handle.is_running
         ):
             return {"uuid": env_uuid, "status": "running"}
-        status = self.get_job_status(env_uuid)
-        self.released_jobs[env_uuid] = status
-        record.handle = None
-        record.compiled_graph = None
-        del self.jobs[env_uuid]
+        status = record.get_status()
+        if status["status"] == "running" and not status["running"]:
+            record.mark_stopped()
+            status = record.get_status()
+        with self._jobs_lock:
+            if self.jobs.get(env_uuid) is not record:
+                return {"uuid": env_uuid, "status": "not_found"}
+            self.jobs.pop(env_uuid)
+            self.released_jobs[env_uuid] = status
+            record.handle = None
+            record.compiled_graph = None
         return {"uuid": env_uuid, "status": "released"}
 
     def continue_job(self, env_uuid: str) -> dict[str, Any]:
@@ -222,15 +246,19 @@ class JobManager:
         return self.continue_job(env_uuid)
 
     def health_check(self) -> dict[str, Any]:
+        with self._jobs_lock:
+            jobs_count = len(self.jobs)
         return {
             "status": "healthy",
             "timestamp": time.time(),
-            "jobs_count": len(self.jobs),
+            "jobs_count": jobs_count,
             "mode": "in-process",
         }
 
     def cleanup_all_jobs(self) -> dict[str, Any]:
-        for env_uuid in list(self.jobs):
+        with self._jobs_lock:
+            job_uuids = list(self.jobs)
+        for env_uuid in job_uuids:
             self.delete_job(env_uuid, force=True)
         return {"status": "success", "message": "All jobs cleaned up"}
 
