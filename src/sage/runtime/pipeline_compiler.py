@@ -717,7 +717,27 @@ class CompiledActorGraph:
             "FilterTransformation",
             "SinkTransformation",
         }
-        return all(type(transformation).__name__ in linear_ops for transformation in self.pipeline)
+        if not all(type(transformation).__name__ in linear_ops for transformation in self.pipeline):
+            return False
+        if self.pipeline[0] is not self.source_transformations[0]:
+            return False
+
+        # stage_ops follows pipeline order, so it is safe only for that exact chain.
+        for index, transformation in enumerate(self.pipeline):
+            upstreams = transformation.upstreams
+            if index == 0:
+                if upstreams:
+                    return False
+            elif len(upstreams) != 1 or upstreams[0] is not self.pipeline[index - 1]:
+                return False
+
+            downstreams = self._downstreams_for(transformation)
+            if index == len(self.pipeline) - 1:
+                if downstreams:
+                    return False
+            elif len(downstreams) != 1 or downstreams[0] != (self.pipeline[index + 1], 0):
+                return False
+        return True
 
     def _submit_linear_actor_batch(self) -> None:
         source_items = [item for _, item in self._collect_source_items()]
