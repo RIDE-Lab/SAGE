@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+from contextlib import nullcontext
 from threading import Lock
 from typing import Any
 
@@ -114,14 +115,20 @@ class _LocalMethodCallFuture(MethodCallFuture):
 
 class _LocalMethodRef(MethodRefProtocol):
     def __init__(
-        self, target: Any, method_name: str, executor: concurrent.futures.Executor
+        self,
+        target: Any,
+        method_name: str,
+        executor: concurrent.futures.Executor,
+        execution_lock: Any,
     ) -> None:
         self._target = target
         self._method_name = method_name
         self._executor = executor
+        self._execution_lock = execution_lock
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
-        return getattr(self._target, self._method_name)(*args, **kwargs)
+        with self._execution_lock:
+            return getattr(self._target, self._method_name)(*args, **kwargs)
 
     def async_call(self, *args: Any, **kwargs: Any) -> MethodCallFuture:
         future = self._executor.submit(self.call, *args, **kwargs)
@@ -137,29 +144,36 @@ class _LocalReplicaPoolMethodRef(MethodRefProtocol):
         targets: tuple[Any, ...],
         method_name: str,
         executor: concurrent.futures.Executor,
+        execution_locks: tuple[Any, ...],
     ) -> None:
         self._targets = targets
         self._method_name = method_name
         self._executor = executor
+        self._execution_locks = execution_locks
         self._selection_lock = Lock()
         self._rr_cursor = 0
 
-    def _select_target(self, *args: Any, **kwargs: Any) -> Any:
+    def _select_index(self, *args: Any, **kwargs: Any) -> int:
         route_key = _extract_route_key(args, kwargs)
         if route_key is not None:
-            return self._targets[_stable_replica_index(route_key, len(self._targets))]
+            return _stable_replica_index(route_key, len(self._targets))
 
         with self._selection_lock:
-            selected = self._targets[self._rr_cursor % len(self._targets)]
+            selected = self._rr_cursor % len(self._targets)
             self._rr_cursor += 1
             return selected
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
-        target = self._select_target(*args, **kwargs)
-        return getattr(target, self._method_name)(*args, **kwargs)
+        index = self._select_index(*args, **kwargs)
+        return self._invoke(index, *args, **kwargs)
+
+    def _invoke(self, index: int, *args: Any, **kwargs: Any) -> Any:
+        with self._execution_locks[index]:
+            return getattr(self._targets[index], self._method_name)(*args, **kwargs)
 
     def async_call(self, *args: Any, **kwargs: Any) -> MethodCallFuture:
-        future = self._executor.submit(self.call, *args, **kwargs)
+        index = self._select_index(*args, **kwargs)
+        future = self._executor.submit(self._invoke, index, *args, **kwargs)
         return _LocalMethodCallFuture(future)
 
     def cancel(self) -> bool:
@@ -180,8 +194,10 @@ class _LocalActorHandle(ActorHandleProtocol):
 
     def get_method(self, name: str) -> MethodRefProtocol:
         if len(self._targets) == 1:
-            return _LocalMethodRef(self._targets[0], name, self._executor)
-        return _LocalReplicaPoolMethodRef(self._targets, name, self._executor)
+            return _LocalMethodRef(self._targets[0], name, self._executor, self._execution_locks[0])
+        return _LocalReplicaPoolMethodRef(
+            self._targets, name, self._executor, self._execution_locks
+        )
 
     @property
     def replica_count(self) -> int:
@@ -190,6 +206,14 @@ class _LocalActorHandle(ActorHandleProtocol):
     def close(self) -> None:
         for target in self._targets:
             _finalize_function(getattr(target, "_fn", target))
+
+    def __getattr__(self, name: str) -> Any:
+        # Routing is fixed at submission even without replica serialization.
+        # The serialization feature supplies real instance locks; standalone
+        # lifecycle cleanup keeps its existing unlocked execution behavior.
+        if name == "_execution_locks":
+            return tuple(nullcontext() for _ in self._targets)
+        raise AttributeError(name)
 
 
 class _UnsupportedFlowHandle(FlowRunHandleProtocol):
