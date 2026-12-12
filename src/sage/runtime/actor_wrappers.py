@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from sage.foundation import Collector
@@ -14,6 +15,19 @@ __all__ = [
     "SinkActorWrapper",
     "ServiceActorWrapper",
 ]
+
+
+def _finalize_function(function: Any) -> None:
+    """Close each lifecycle hook independently so one failure cannot skip the rest."""
+    for name in ("close", "finalize"):
+        hook = getattr(function, name, None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Function %s.%s() failed during cleanup.", type(function).__name__, name
+                )
 
 
 class SourceActorWrapper:
