@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +23,7 @@ from .actor_wrappers import (
     SinkActorWrapper,
     SourceActorWrapper,
 )
+from .stream_execution import start_streaming
 
 logger = logging.getLogger(__name__)
 
@@ -359,6 +361,7 @@ class CompiledActorGraph:
     source_transformations: list[Any] = field(default_factory=list)
     pipeline: list[Any] = field(default_factory=list)
     downstream_edges: dict[str, list[tuple[Any, int]]] = field(default_factory=dict)
+    _stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _instances: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _dispatch_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _service_runtime: _LightweightServiceRuntime | None = field(
@@ -367,6 +370,9 @@ class CompiledActorGraph:
     _finalized: bool = field(default=False, init=False, repr=False)
     _closed_sources: set[str] = field(default_factory=set, init=False, repr=False)
     _replica_round_robin: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _on_stream_failure: Callable[[Exception], None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def _start_worker_runtime(self) -> None:
         """Legacy compatibility hook retained for tests guarding the actor-stage path."""
@@ -568,12 +574,16 @@ class CompiledActorGraph:
         source_transformation: Any,
         item: Any,
         instances: dict[str, Any],
+        *,
+        stop_event: threading.Event | None = None,
     ) -> None:
         queue: deque[tuple[Any, Packet]] = deque()
         source_packet = Packet(payload=item)
         self._enqueue_downstreams(queue, source_transformation, source_packet)
 
         while queue:
+            if stop_event is not None and stop_event.is_set():
+                break
             transformation, packet = queue.popleft()
             self._process_packet(transformation, packet, instances, queue)
 
@@ -793,21 +803,7 @@ class CompiledActorGraph:
         return None
 
     def _submit_streaming(self) -> _StreamingFlowHandle:
-        stop_event = threading.Event()
-        instances = self._build_instances()
-        source_threads: list[threading.Thread] = []
-
-        for transformation in self.source_transformations:
-            source_thread = threading.Thread(
-                target=self._run_source_thread,
-                args=(transformation, instances, stop_event),
-                daemon=True,
-                name=f"sage-source-{transformation.basename}",
-            )
-            source_thread.start()
-            source_threads.append(source_thread)
-
-        return _StreamingFlowHandle(source_threads, stop_event=stop_event)
+        return start_streaming(self)
 
     def _run_source_thread(
         self,
@@ -821,26 +817,29 @@ class CompiledActorGraph:
                 if status == "closed":
                     break
                 if status == "idle":
-                    time.sleep(getattr(transformation, "delay", 0.01))
+                    stop_event.wait(getattr(transformation, "delay", 0.01))
                     continue
                 with self._dispatch_lock:
-                    self._dispatch_from_source(transformation, item, instances)
-        except Exception:
+                    if stop_event.is_set():
+                        break
+                    self._dispatch_from_source(
+                        transformation, item, instances, stop_event=stop_event
+                    )
+        except Exception as exc:
+            callback = getattr(self, "_on_stream_failure", None)
+            if callback is not None:
+                stop_event.set()
+                callback(exc)
             logger.exception(
                 "Source function '%s' raised an exception in streaming mode.",
                 transformation.function_class.__name__,
+                exc_info=exc,
             )
         finally:
             logger.debug(
                 "Source thread for '%s' exiting.",
                 transformation.function_class.__name__,
             )
-            if not any(
-                thread.is_alive()
-                for thread in threading.enumerate()
-                if thread.name.startswith("sage-source-")
-            ):
-                self._finalize_functions(instances)
 
 
 class PipelineCompiler:
