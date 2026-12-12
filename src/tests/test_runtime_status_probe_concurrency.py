@@ -197,3 +197,49 @@ def test_pause_rechecks_identity_before_stopping_a_rebound_handle():
     finally:
         with manager._jobs_lock:
             manager.jobs.pop(record.uuid, None)
+
+
+def test_replica_selection_precedes_executor_scheduling():
+    from concurrent.futures import Future
+
+    from sage.runtime.local_backend import LocalRuntimeAdapter
+
+    class ReverseExecutor:
+        def __init__(self):
+            self.calls = []
+
+        def submit(self, function, *args, **kwargs):
+            future = Future()
+            self.calls.append((function, args, kwargs, future))
+            return future
+
+        def flush(self):
+            for function, args, kwargs, future in reversed(self.calls):
+                future.set_result(function(*args, **kwargs))
+
+        def shutdown(self, wait=True):
+            pass
+
+    class Actor:
+        next_index = 0
+
+        def __init__(self):
+            self.index = Actor.next_index
+            Actor.next_index += 1
+
+        def execute(self, value):
+            return value, self.index
+
+    adapter = LocalRuntimeAdapter()
+    adapter.start()
+    adapter._executor.shutdown(wait=True)
+    executor = ReverseExecutor()
+    adapter._executor = executor
+    try:
+        handle = adapter.create(Actor, actor_config={"parallelism": 2})
+        method = handle.get_method("execute")
+        futures = [method.async_call(value) for value in range(4)]
+        executor.flush()
+        assert [future.result() for future in futures] == [(0, 0), (1, 1), (2, 0), (3, 1)]
+    finally:
+        adapter.stop()
