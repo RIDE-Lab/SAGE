@@ -180,6 +180,16 @@ class _LocalReplicaPoolMethodRef(MethodRefProtocol):
 
 
 class _LocalActorHandle(ActorHandleProtocol):
+    def __getattr__(self, name: str) -> Any:
+        from contextlib import nullcontext
+
+        # Routing is fixed at submission even without replica serialization.
+        # The serialization feature supplies real instance locks; standalone
+        # lifecycle cleanup keeps its existing unlocked execution behavior.
+        if name == "_execution_locks":
+            return tuple(nullcontext() for _ in self._targets)
+        raise AttributeError(name)
+
     def __init__(
         self,
         target: Any | tuple[Any, ...],
@@ -205,16 +215,6 @@ class _LocalActorHandle(ActorHandleProtocol):
     def close(self) -> None:
         for target in self._targets:
             _finalize_function(getattr(target, "_fn", target))
-
-    def __getattr__(self, name: str) -> Any:
-        from contextlib import nullcontext
-
-        # Routing is fixed at submission even without replica serialization.
-        # The serialization feature supplies real instance locks; standalone
-        # lifecycle cleanup keeps its existing unlocked execution behavior.
-        if name == "_execution_locks":
-            return tuple(nullcontext() for _ in self._targets)
-        raise AttributeError(name)
 
 
 class _UnsupportedFlowHandle(FlowRunHandleProtocol):
