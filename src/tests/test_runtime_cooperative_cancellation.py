@@ -175,7 +175,16 @@ def test_cancel_exits_feedback_queue_without_another_iteration(env, autostop):
 
 
 @pytest.mark.parametrize("parallelism", [1, 2])
-def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parallelism):
+def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parallelism, monkeypatch):
+    from sage.runtime.local_backend import LocalRuntimeAdapter
+
+    # Bound the worker count as well as the replica count. This has the same
+    # in-flight limit before and after the replica-serialization PR is merged.
+    adapter = LocalRuntimeAdapter()
+    adapter.start()
+    adapter._executor.shutdown(wait=True)
+    adapter._executor = ThreadPoolExecutor(max_workers=parallelism)
+    monkeypatch.setattr("sage.runtime.job_manager.get_local_runtime_backend", lambda: adapter)
     all_entered, release, last_release = Event(), Event(), Event()
     lock = Lock()
     started, seen = [], []
@@ -185,22 +194,23 @@ def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parall
         def execute(self, item):
             with lock:
                 started.append(item)
-                if len(started) == 8:
+                if len(started) == parallelism:
                     all_entered.set()
-            if item == 7:
+            if item == parallelism - 1:
                 assert last_release.wait(3)
             else:
                 assert release.wait(3)
                 first_finished.set()
             return item
 
-    env.from_batch(list(range(32))).map(BlockedMap, parallelism=parallelism).sink(seen.append)
+    env.from_batch(list(range(8))).map(BlockedMap, parallelism=parallelism).sink(seen.append)
     thread, errors = _start_submit(env, True)
     try:
         assert all_entered.wait(3)
         env.stop(timeout=0)
         release.set()
-        assert first_finished.wait(2)
+        if parallelism > 1:
+            assert first_finished.wait(2)
         assert _handle(env).is_running
         assert thread.is_alive()
         assert env.jobmanager.get_job_status(env.env_uuid)["status"] == "stopping"
@@ -209,8 +219,9 @@ def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parall
         release.set()
         last_release.set()
         _join_execution(env, thread)
+        adapter.stop()
     assert errors == []
-    assert sorted(started) == list(range(8))
+    assert sorted(started) == list(range(parallelism))
     assert seen == []
 
 

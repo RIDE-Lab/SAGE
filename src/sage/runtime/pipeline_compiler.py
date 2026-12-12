@@ -22,7 +22,7 @@ from .actor_wrappers import (
     SinkActorWrapper,
     SourceActorWrapper,
 )
-from .local_backend import _is_current_local_call
+from .stream_execution import start_streaming
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +339,8 @@ class _StreamingFlowHandle:
         self._submission_thread = threading.current_thread()
 
     def stop(self, timeout: float = 30.0) -> None:
+        from .cooperative_call import is_current_local_call
+
         self._stop_event.set()
         # Operators may request their own cancellation; never join the caller.
         if (
@@ -347,7 +349,7 @@ class _StreamingFlowHandle:
                 threading.current_thread() is self._submission_thread
                 and not self._submission_done.is_set()
             )
-            or _is_current_local_call(self._stop_event)
+            or is_current_local_call(self._stop_event)
         ):
             return
 
@@ -376,11 +378,11 @@ class CompiledActorGraph:
     source_transformation: Any | None
     actor_handles: list[Any] = field(default_factory=list)
     adapter: Any = None
+    _execution_handle: _StreamingFlowHandle | None = field(default=None, init=False, repr=False)
     source_transformations: list[Any] = field(default_factory=list)
     pipeline: list[Any] = field(default_factory=list)
     downstream_edges: dict[str, list[tuple[Any, int]]] = field(default_factory=dict)
     _stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
-    _execution_handle: _StreamingFlowHandle | None = field(default=None, init=False, repr=False)
     _instances: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _dispatch_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _service_runtime: _LightweightServiceRuntime | None = field(
@@ -594,12 +596,16 @@ class CompiledActorGraph:
         source_transformation: Any,
         item: Any,
         instances: dict[str, Any],
+        *,
+        stop_event: threading.Event | None = None,
     ) -> None:
         queue: deque[tuple[Any, Packet]] = deque()
         source_packet = Packet(payload=item)
         self._enqueue_downstreams(queue, source_transformation, source_packet)
 
-        while queue and not self._stop_event.is_set():
+        while queue:
+            if stop_event is not None and stop_event.is_set():
+                break
             transformation, packet = queue.popleft()
             self._process_packet(transformation, packet, instances, queue)
 
@@ -705,15 +711,55 @@ class CompiledActorGraph:
         return self._execution_handle
 
     def submit(self, autostop: bool = False) -> Any:
-        handle = self._prepare_execution_handle(autostop)
+        prepare = getattr(self, "_prepare_execution_handle", None)
+        handle = prepare(autostop) if prepare is not None else None
         try:
-            if self._stop_event.is_set():
+            stop_event = getattr(self, "_stop_event", None)
+            if stop_event is not None and stop_event.is_set():
                 return None if autostop else handle
             if autostop:
-                return self._submit_batch()
+                self._batch_running = True
+                try:
+                    return self._submit_batch()
+                finally:
+                    try:
+                        self._finalize_functions(self._instances)
+                    finally:
+                        self._batch_running = False
             return self._submit_streaming()
         finally:
-            handle._submission_done.set()
+            if handle is not None:
+                handle._submission_done.set()
+
+    def _call_stage(self, method_ref: Any, items: list[Any]) -> list[Any]:
+        stop_event = getattr(self, "_stop_event", None)
+        futures = []
+        results = []
+        try:
+            for item in items:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                futures.append(method_ref.async_call(item))
+            for future in futures:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                results.append(future.result())
+        finally:
+            if stop_event is not None and stop_event.is_set():
+                for future in futures:
+                    future.cancel()
+            error = None
+            for future in futures:
+                try:
+                    future.result()
+                except concurrent.futures.CancelledError:
+                    pass
+                except Exception as exc:
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+        return results
 
     def _execute_chain(self, items: list[Any], ops: list[tuple[str, Any]]) -> list[Any]:
         if self._stop_event.is_set():
@@ -731,47 +777,23 @@ class CompiledActorGraph:
                 method_ref.call(item)
             return []
 
-        futures = []
-        next_items: list[Any] = []
-        try:
-            for item in items:
-                if self._stop_event.is_set():
-                    break
-                futures.append(method_ref.async_call(item))
-            for item, future in zip(items, futures, strict=False):
-                if self._stop_event.is_set():
-                    break
-                result = future.result()
-                if self._stop_event.is_set():
-                    break
-                if op_type == _OP_FILTER:
-                    if result:
-                        next_items.append(item)
-                elif op_type == _OP_FLATMAP:
-                    if result is None:
-                        continue
-                    if hasattr(result, "__iter__") and not isinstance(result, (str, bytes)):
-                        next_items.extend(result)
-                    else:
-                        next_items.append(result)
+        if op_type == _OP_FLATMAP:
+            next_items: list[Any] = []
+            for result in self._call_stage(method_ref, items):
+                if result is None:
+                    continue
+                if hasattr(result, "__iter__") and not isinstance(result, (str, bytes)):
+                    next_items.extend(result)
                 else:
                     next_items.append(result)
-        finally:
-            if self._stop_event.is_set():
-                for future in futures:
-                    future.cancel()
-                # Keep the execution handle live until every in-flight call exits.
-                error = None
-                for future in futures:
-                    try:
-                        future.result()
-                    except concurrent.futures.CancelledError:
-                        pass
-                    except Exception as exc:
-                        if error is None:
-                            error = exc
-                if error is not None:
-                    raise error
+            return self._execute_chain(next_items, remaining)
+
+        if op_type == _OP_FILTER:
+            results = self._call_stage(method_ref, items)
+            next_items = [item for item, accepted in zip(items, results, strict=False) if accepted]
+            return self._execute_chain(next_items, remaining)
+
+        next_items = self._call_stage(method_ref, items)
         return self._execute_chain(next_items, remaining)
 
     def _can_execute_linear_actor_batch(self) -> bool:
@@ -863,23 +885,7 @@ class CompiledActorGraph:
         return None
 
     def _submit_streaming(self) -> _StreamingFlowHandle:
-        handle = self._prepare_execution_handle(False)
-        stop_event = self._stop_event
-        instances = self._build_instances()
-
-        for transformation in self.source_transformations:
-            if stop_event.is_set():
-                break
-            source_thread = threading.Thread(
-                target=self._run_source_thread,
-                args=(transformation, instances, stop_event),
-                daemon=True,
-                name=f"sage-source-{transformation.basename}",
-            )
-            handle._threads.append(source_thread)
-            source_thread.start()
-
-        return handle
+        return start_streaming(self)
 
     def _run_source_thread(
         self,
@@ -896,23 +902,26 @@ class CompiledActorGraph:
                     stop_event.wait(getattr(transformation, "delay", 0.01))
                     continue
                 with self._dispatch_lock:
-                    self._dispatch_from_source(transformation, item, instances)
-        except Exception:
+                    if stop_event.is_set():
+                        break
+                    self._dispatch_from_source(
+                        transformation, item, instances, stop_event=stop_event
+                    )
+        except Exception as exc:
+            callback = getattr(self, "_on_stream_failure", None)
+            if callback is not None:
+                stop_event.set()
+                callback(exc)
             logger.exception(
                 "Source function '%s' raised an exception in streaming mode.",
                 transformation.function_class.__name__,
+                exc_info=exc,
             )
         finally:
             logger.debug(
                 "Source thread for '%s' exiting.",
                 transformation.function_class.__name__,
             )
-            if not any(
-                thread.is_alive()
-                for thread in threading.enumerate()
-                if thread.name.startswith("sage-source-")
-            ):
-                self._finalize_functions(instances)
 
 
 class PipelineCompiler:

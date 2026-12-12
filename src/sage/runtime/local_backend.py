@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
-from contextvars import ContextVar
-from threading import Event, Lock
+import threading
+from threading import Lock
 from typing import Any
 
 from sage.foundation import CustomLogger
@@ -18,14 +18,9 @@ from .backend_protocol import (
     NodeInfoProtocol,
     RuntimeBackendProtocol,
 )
+from .cooperative_call import CancellableActor
 
 __all__ = ["LocalRuntimeAdapter", "get_local_runtime_backend"]
-
-_current_stop_event: ContextVar[Event | None] = ContextVar("local_stop_event", default=None)
-
-
-def _is_current_local_call(stop_event: Event) -> bool:
-    return _current_stop_event.get() is stop_event
 
 
 def _replica_count_from_actor_config(actor_config: Any) -> int:
@@ -120,25 +115,14 @@ class _LocalMethodCallFuture(MethodCallFuture):
 
 class _LocalMethodRef(MethodRefProtocol):
     def __init__(
-        self,
-        target: Any,
-        method_name: str,
-        executor: concurrent.futures.Executor,
-        stop_event: Event | None = None,
+        self, target: Any, method_name: str, executor: concurrent.futures.Executor
     ) -> None:
         self._target = target
         self._method_name = method_name
         self._executor = executor
-        self._stop_event = stop_event
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
-        if self._stop_event is not None and self._stop_event.is_set():
-            return None
-        token = _current_stop_event.set(self._stop_event)
-        try:
-            return getattr(self._target, self._method_name)(*args, **kwargs)
-        finally:
-            _current_stop_event.reset(token)
+        return getattr(self._target, self._method_name)(*args, **kwargs)
 
     def async_call(self, *args: Any, **kwargs: Any) -> MethodCallFuture:
         future = self._executor.submit(self.call, *args, **kwargs)
@@ -154,12 +138,10 @@ class _LocalReplicaPoolMethodRef(MethodRefProtocol):
         targets: tuple[Any, ...],
         method_name: str,
         executor: concurrent.futures.Executor,
-        stop_event: Event | None = None,
     ) -> None:
         self._targets = targets
         self._method_name = method_name
         self._executor = executor
-        self._stop_event = stop_event
         self._selection_lock = Lock()
         self._rr_cursor = 0
 
@@ -174,14 +156,8 @@ class _LocalReplicaPoolMethodRef(MethodRefProtocol):
             return selected
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
-        if self._stop_event is not None and self._stop_event.is_set():
-            return None
         target = self._select_target(*args, **kwargs)
-        token = _current_stop_event.set(self._stop_event)
-        try:
-            return getattr(target, self._method_name)(*args, **kwargs)
-        finally:
-            _current_stop_event.reset(token)
+        return getattr(target, self._method_name)(*args, **kwargs)
 
     def async_call(self, *args: Any, **kwargs: Any) -> MethodCallFuture:
         future = self._executor.submit(self.call, *args, **kwargs)
@@ -196,19 +172,17 @@ class _LocalActorHandle(ActorHandleProtocol):
         self,
         target: Any | tuple[Any, ...],
         executor: concurrent.futures.Executor,
-        stop_event: Event | None = None,
     ) -> None:
         if isinstance(target, tuple):
             self._targets = target
         else:
             self._targets = (target,)
         self._executor = executor
-        self._stop_event = stop_event
 
     def get_method(self, name: str) -> MethodRefProtocol:
         if len(self._targets) == 1:
-            return _LocalMethodRef(self._targets[0], name, self._executor, self._stop_event)
-        return _LocalReplicaPoolMethodRef(self._targets, name, self._executor, self._stop_event)
+            return _LocalMethodRef(self._targets[0], name, self._executor)
+        return _LocalReplicaPoolMethodRef(self._targets, name, self._executor)
 
     @property
     def replica_count(self) -> int:
@@ -243,6 +217,15 @@ class _LocalNodeInfo(NodeInfoProtocol):
 
 class LocalRuntimeAdapter(RuntimeBackendProtocol):
     supports_cooperative_cancellation = True
+
+    def prepare_submission(self, autostop: bool) -> Any:
+        from .pipeline_compiler import _StreamingFlowHandle
+
+        return _StreamingFlowHandle(
+            threading.current_thread() if autostop else [],
+            stop_event=threading.Event(),
+            batch=autostop,
+        )
 
     def __init__(self) -> None:
         self._started = False
@@ -289,7 +272,9 @@ class LocalRuntimeAdapter(RuntimeBackendProtocol):
         )
         assert self._executor is not None
         stop_event = actor_config.get("stop_event") if isinstance(actor_config, dict) else None
-        return _LocalActorHandle(instances, self._executor, stop_event)
+        if stop_event is not None:
+            instances = tuple(CancellableActor(instance, stop_event) for instance in instances)
+        return _LocalActorHandle(instances, self._executor)
 
     def submit(
         self,
