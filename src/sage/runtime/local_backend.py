@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
-from contextlib import nullcontext
 from threading import Lock
 from typing import Any
 
@@ -208,6 +207,8 @@ class _LocalActorHandle(ActorHandleProtocol):
             _finalize_function(getattr(target, "_fn", target))
 
     def __getattr__(self, name: str) -> Any:
+        from contextlib import nullcontext
+
         # Routing is fixed at submission even without replica serialization.
         # The serialization feature supplies real instance locks; standalone
         # lifecycle cleanup keeps its existing unlocked execution behavior.
