@@ -92,17 +92,24 @@ class LocalEnvironment(BaseEnvironment):
 
         return self._jobmanager
 
-    def stop(self):
+    def stop(self, timeout: float = 30.0):
+        """Request cancellation and wait at most timeout seconds for in-flight work.
+
+        A timed-out job remains stopping until its active calls exit. Cancellation
+        is cooperative: it prevents further dispatch but cannot interrupt user I/O.
+        """
         if not self.env_uuid:
             self.logger.warning("Environment not submitted, nothing to stop")
             return
 
         self.logger.info("Stopping pipeline...")
         try:
-            response = self.jobmanager.pause_job(self.env_uuid)
+            response = self.jobmanager.pause_job(self.env_uuid, timeout=timeout)
             if response.get("status") in {"success", "stopped"}:
                 self.is_running = False
                 self.logger.info("Pipeline stopped successfully")
+            elif response.get("status") == "stopping":
+                self.logger.info(response["message"])
             else:
                 self.logger.warning(f"Failed to stop pipeline: {response.get('message')}")
         except Exception as exc:  # noqa: BLE001
