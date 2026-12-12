@@ -23,6 +23,7 @@ from .actor_wrappers import (
     SourceActorWrapper,
     _finalize_function,
 )
+from .stream_execution import start_streaming
 
 logger = logging.getLogger(__name__)
 
@@ -368,7 +369,6 @@ class CompiledActorGraph:
     _finalize_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
     _batch_running: bool = field(default=False, init=False, repr=False)
     _linear_actor_batch: bool = field(default=False, init=False, repr=False)
-    _active_source_threads: int = field(default=0, init=False, repr=False)
     _finalized: bool = field(default=False, init=False, repr=False)
     _closed_sources: set[str] = field(default_factory=set, init=False, repr=False)
     _replica_round_robin: dict[str, int] = field(default_factory=dict, init=False, repr=False)
@@ -679,28 +679,55 @@ class CompiledActorGraph:
             self._service_runtime.close()
 
     def submit(self, autostop: bool = False) -> Any:
-        if autostop:
-            self._batch_running = True
-            try:
-                return self._submit_batch()
-            finally:
+        prepare = getattr(self, "_prepare_execution_handle", None)
+        handle = prepare(autostop) if prepare is not None else None
+        try:
+            stop_event = getattr(self, "_stop_event", None)
+            if stop_event is not None and stop_event.is_set():
+                return None if autostop else handle
+            if autostop:
+                self._batch_running = True
                 try:
-                    self._finalize_functions(self._instances)
+                    return self._submit_batch()
                 finally:
-                    self._batch_running = False
-        return self._submit_streaming()
+                    try:
+                        self._finalize_functions(self._instances)
+                    finally:
+                        self._batch_running = False
+            return self._submit_streaming()
+        finally:
+            if handle is not None:
+                handle._submission_done.set()
 
     def _call_stage(self, method_ref: Any, items: list[Any]) -> list[Any]:
-        futures = [method_ref.async_call(item) for item in items]
+        stop_event = getattr(self, "_stop_event", None)
+        futures = []
+        results = []
         try:
-            return [future.result() for future in futures]
+            for item in items:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                futures.append(method_ref.async_call(item))
+            for future in futures:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                results.append(future.result())
         finally:
-            # Even after one item fails, do not close replicas still processing other items.
+            if stop_event is not None and stop_event.is_set():
+                for future in futures:
+                    future.cancel()
+            error = None
             for future in futures:
                 try:
                     future.result()
-                except Exception:
+                except concurrent.futures.CancelledError:
                     pass
+                except Exception as exc:
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+        return results
 
     def _execute_chain(self, items: list[Any], ops: list[tuple[str, Any]]) -> list[Any]:
         if not ops or not items:
@@ -821,24 +848,7 @@ class CompiledActorGraph:
         return None
 
     def _submit_streaming(self) -> _StreamingFlowHandle:
-        stop_event = threading.Event()
-        instances = self._build_instances()
-        source_threads: list[threading.Thread] = []
-        self._active_source_threads = len(self.source_transformations)
-        if not self._active_source_threads:
-            self._finalize_functions(instances)
-
-        for transformation in self.source_transformations:
-            source_thread = threading.Thread(
-                target=self._run_source_thread,
-                args=(transformation, instances, stop_event),
-                daemon=True,
-                name=f"sage-source-{transformation.basename}",
-            )
-            source_thread.start()
-            source_threads.append(source_thread)
-
-        return _StreamingFlowHandle(source_threads, stop_event=stop_event)
+        return start_streaming(self)
 
     def _run_source_thread(
         self,
@@ -866,11 +876,6 @@ class CompiledActorGraph:
                 "Source thread for '%s' exiting.",
                 transformation.function_class.__name__,
             )
-            with self._finalize_lock:
-                self._active_source_threads -= 1
-                last_source = self._active_source_threads == 0
-            if last_source:
-                self._finalize_functions(instances)
 
 
 class PipelineCompiler:
