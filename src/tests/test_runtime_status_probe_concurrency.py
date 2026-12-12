@@ -243,3 +243,188 @@ def test_replica_selection_precedes_executor_scheduling():
         assert [future.result() for future in futures] == [(0, 0), (1, 1), (2, 0), (3, 1)]
     finally:
         adapter.stop()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("removal", ["delete_job"])
+@pytest.mark.parametrize(
+    "query,phase",
+    [
+        ("get_status", "before_probe"),
+        ("get_status", "in_probe"),
+        ("pause_job", "before_probe"),
+        ("pause_job", "before_stop"),
+        ("pause_job", "in_stop"),
+    ],
+)
+def test_detachment_orders_snapshots_without_waiting_for_in_flight_calls(
+    monkeypatch, failed, removal, query, phase
+):
+    from threading import Event, Thread, current_thread
+    from types import SimpleNamespace
+
+    from sage.runtime.job_manager import JobManager, JobRecord
+
+    class CheckedRecord(JobRecord):
+        check_detachment = False
+
+        def __setattr__(self, name, value):
+            if self.check_detachment and name in {"handle", "compiled_graph"} and value is None:
+                assert self._lock.locked(), "execution fields were detached without the record lock"
+            super().__setattr__(name, value)
+
+    manager = JobManager()
+    record = CheckedRecord(
+        f"detach-{query}-{phase}-{removal}-{failed}",
+        "detachment",
+        1,
+        False,
+        SimpleNamespace(_batch_running=False),
+    )
+    ready, resume, removed = Event(), Event(), Event()
+    calls, results, removals, errors = [], [], [], []
+    gated = False
+    reader = None
+
+    def wait_outside_locks():
+        assert not record._lock.locked()
+        assert not manager._jobs_lock.locked()
+        ready.set()
+        assert resume.wait(5)
+
+    class Handle:
+        @property
+        def is_running(self):
+            assert not record._lock.locked()
+            assert not manager._jobs_lock.locked()
+            is_reader = current_thread() is reader
+            calls.append(("probe", is_reader))
+            if is_reader and phase == "in_probe":
+                wait_outside_locks()
+            # A late True observation must never revive the detached record.
+            return is_reader
+
+        def stop(self, timeout=None):
+            calls.append(("stop", current_thread() is reader))
+            assert phase == "in_stop", "a known stale handle was stopped"
+            wait_outside_locks()
+
+    handle = Handle()
+    record.mark_running(handle)
+    record.check_detachment = True
+    original_snapshot = record._execution_snapshot
+    original_stop = record._stop_if_current
+
+    def snapshot():
+        nonlocal gated
+        value = original_snapshot()
+        if current_thread() is reader and phase == "before_probe" and not gated:
+            gated = True
+            wait_outside_locks()
+        return value
+
+    def stop(*args):
+        if current_thread() is reader and phase == "before_stop":
+            wait_outside_locks()
+        return original_stop(*args)
+
+    monkeypatch.setattr(record, "_execution_snapshot", snapshot)
+    monkeypatch.setattr(record, "_stop_if_current", stop)
+    with manager._jobs_lock:
+        manager.jobs[record.uuid] = record
+
+    def read():
+        try:
+            results.append(
+                record.get_status() if query == "get_status" else manager.pause_job(record.uuid)
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    def remove():
+        try:
+            if failed:
+                record.mark_failed("first failure")
+            removals.append(getattr(manager, removal)(record.uuid))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            removed.set()
+
+    reader = Thread(target=read, daemon=True)
+    remover = Thread(target=remove, daemon=True)
+    reader.start()
+    try:
+        assert ready.wait(2)
+        remover.start()
+        # This must finish while A is still parked outside the lock. No lease
+        # count or slow in-flight probe/stop is allowed to hold removal hostage.
+        assert removed.wait(2), "detachment waited for another request's external call"
+        assert errors == []
+        assert removals[0]["status"] == ("released" if removal == "release_job" else "deleted")
+        with record._lock:
+            assert record.handle is record.compiled_graph is None
+            assert record._detached
+        terminal = record.get_status()
+        expected = "failed" if failed else "stopped"
+        assert terminal["status"] == expected
+        assert terminal["running"] is False
+        before = list(calls)
+        # Fresh requests after detachment must make exactly zero handle calls.
+        assert record.get_status() == terminal
+        assert manager.pause_job(record.uuid)["status"] == "not_found"
+        manager.get_job_status(record.uuid)
+        assert calls == before
+        resume.set()
+        reader.join(3)
+        remover.join(3)
+        assert not reader.is_alive() and not remover.is_alive()
+        assert errors == []
+        assert results[0]["status"] == expected
+        assert record.get_status() == terminal
+        assert sum(kind == "stop" for kind, _ in calls) == (phase == "in_stop")
+        # Delayed callbacks cannot attach an execution to an archived record.
+        record.mark_running(handle)
+        record.mark_failed("late callback")
+        before = list(calls)
+        assert record.get_status() == terminal
+        assert manager.pause_job(record.uuid)["status"] == "not_found"
+        assert calls == before
+        summaries = manager.released_jobs if removal == "release_job" else manager.deleted_jobs
+        assert summaries[record.uuid] == terminal
+    finally:
+        resume.set()
+        reader.join(3)
+        if remover.ident is not None:
+            remover.join(3)
+        with manager._jobs_lock:
+            manager.jobs.pop(record.uuid, None)
+            manager.deleted_jobs.pop(record.uuid, None)
+            manager.released_jobs.pop(record.uuid, None)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_generation_rejects_an_observation_after_same_handle_rebinding(failed):
+    record = JobRecord("same-handle-generation", "generation", 1, False, None)
+    observations = []
+
+    class Handle:
+        @property
+        def is_running(self):
+            observations.append("probe")
+            if len(observations) == 1:
+                record.mark_running(self)
+                return False
+            return True
+
+    handle = Handle()
+    record.mark_running(handle)
+    if failed:
+        record.mark_failed("first failure")
+    completed_at = record.completed_at
+    status = record.get_status()
+    assert observations == ["probe", "probe"]
+    assert status["status"] == ("failed" if failed else "running")
+    assert status["running"] is True
+    assert status["completed_at"] == completed_at
+    assert status["error"] == ("first failure" if failed else None)
