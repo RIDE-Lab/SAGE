@@ -189,6 +189,19 @@ def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parall
     lock = Lock()
     started, seen = [], []
     first_finished = Event()
+    all_submitted = Event()
+    submission_count = 0
+    submit = adapter._executor.submit
+
+    def tracked_submit(*args, **kwargs):
+        nonlocal submission_count
+        future = submit(*args, **kwargs)
+        submission_count += 1
+        if submission_count == 8:
+            all_submitted.set()
+        return future
+
+    monkeypatch.setattr(adapter._executor, "submit", tracked_submit)
 
     class BlockedMap(MapFunction):
         def execute(self, item):
@@ -207,6 +220,7 @@ def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parall
     thread, errors = _start_submit(env, True)
     try:
         assert all_entered.wait(3)
+        assert all_submitted.wait(3)
         env.stop(timeout=0)
         release.set()
         if parallelism > 1:
@@ -222,6 +236,7 @@ def test_cancel_skips_queued_actor_calls_and_waits_for_all_in_flight(env, parall
         adapter.stop()
     assert errors == []
     assert sorted(started) == list(range(parallelism))
+    assert submission_count == 8
     assert seen == []
 
 
