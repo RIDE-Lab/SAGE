@@ -147,7 +147,7 @@ class InteractiveRun:
         self._allowed = allowed
         self._closed = self._reading = self._closing_source = False
         self.close_timed_out = False
-        self._error: Exception | None = None
+        self._error: BaseException | None = None
         self._task = self._loop.create_task(self._produce(plan, request))
 
     @property
@@ -171,49 +171,65 @@ class InteractiveRun:
         """Count frames that had to wait at least once."""
         return self._channel.blocked
 
+    def _fail(self, error: BaseException) -> None:
+        # Publish failure before cleanup can suspend. Explicit abort has
+        # already closed the reader and must not turn into a read error.
+        if not self._closed and self._error is None:
+            self._error = error
+        self._channel.abort()
+
+    async def _close_source(self, source: AsyncIterator[Any], timeout: float | None) -> None:
+        self._closing_source = True
+        close = getattr(source, "aclose", None)
+        if close is None:
+            return
+        deadline = asyncio.timeout(timeout)
+        try:
+            async with deadline:
+                await close()
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+        finally:
+            self.close_timed_out = timeout is not None and deadline.expired()
+
     async def _produce(self, plan: InteractivePlan, request: Any) -> None:
         limit = plan._limit()
+        acquired = False
+        source = None
         try:
             if limit is not None:
                 await limit.acquire()
-            try:
-                context = await plan.prepare(request)
-                if self._closed:
-                    return
-                source = plan.stream(request, context)
-                try:
-                    async for item in source:
-                        if self._closed or not self._allowed(item):
-                            self._channel.abort()
-                            return
-                        size = plan.size_of(item) if plan.size_of is not None else 0
-                        if type(size) is not int or size < 0:
-                            raise ValueError("size_of must return a nonnegative integer")
-                        if not await self._channel.put(item, size):
-                            return
-                except Exception as exc:
-                    self._error = exc
+                acquired = True
+            context = await plan.prepare(request)
+            if self._closed:
+                return
+            source = plan.stream(request, context)
+            async for item in source:
+                if self._closed or not self._allowed(item):
                     self._channel.abort()
-                finally:
-                    self._closing_source = True
-                    close = getattr(source, "aclose", None)
-                    if close is not None:
-                        try:
-                            await asyncio.wait_for(close(), timeout=plan.close_timeout)
-                        except TimeoutError:
-                            self.close_timed_out = True
-            finally:
-                if limit is not None:
-                    limit.release()
-        except asyncio.CancelledError:
-            self._channel.abort()
-            raise
-        except Exception as exc:
-            if self._error is None:
-                self._error = exc
-            self._channel.abort()
+                    return
+                size = plan.size_of(item) if plan.size_of is not None else 0
+                if type(size) is not int or size < 0:
+                    raise ValueError("size_of must return a nonnegative integer")
+                if not await self._channel.put(item, size):
+                    return
+        except BaseException as exc:
+            self._fail(exc)
+            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
         finally:
-            self._channel.close()
+            try:
+                if source is not None:
+                    await self._close_source(source, plan.close_timeout)
+            except BaseException as exc:
+                self._fail(exc)
+                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                    raise
+            finally:
+                if acquired and limit is not None:
+                    limit.release()
+                self._channel.close()
 
     def abort(self) -> None:
         """Discard queued frames immediately and request producer cancellation."""
@@ -241,7 +257,10 @@ class InteractiveRun:
         """Commit one permitted frame or return False at EOF or revocation.
 
         Producer errors discard pending frames and are raised on the next
-        read unless aborted. Callback failures abort and propagate unchanged.
+        read unless aborted. This includes cancellation raised by the source.
+        Only expiry of our own close deadline sets close_timed_out. An
+        earlier production error takes precedence over a cleanup failure.
+        Callback failures abort and propagate unchanged.
         """
         if self._reading:
             raise RuntimeError("only one reader is supported")

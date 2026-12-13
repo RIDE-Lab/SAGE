@@ -143,9 +143,20 @@ async def test_thread_abort(pending):
         reader = asyncio.create_task(run.deliver(unexpected)) if pending else None
         await asyncio.sleep(0)
         assert run.depth == (0 if pending else 2)
-        thread = threading.Thread(target=run.abort_threadsafe)
+        # Thread completion only confirms scheduling. Queue a marker after
+        # abort on the same loop before checking post-abort delivery.
+        loop = asyncio.get_running_loop()
+        processed = asyncio.Event()
+
+        def notify():
+            run.abort_threadsafe()
+            loop.call_soon_threadsafe(processed.set)
+
+        thread = threading.Thread(target=notify)
         thread.start()
+        await asyncio.wait_for(processed.wait(), 2)
         await asyncio.to_thread(thread.join)
+        assert run.depth == run.current_bytes == 0
         if reader is not None:
             assert not await asyncio.wait_for(reader, 2)
         assert not await run.deliver(unexpected)
@@ -363,3 +374,134 @@ async def test_cancel_pending_reader():
         with pytest.raises(asyncio.CancelledError):
             await reader
     assert run._task.cancelled()
+
+
+class Fatal(BaseException):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [Fatal, asyncio.CancelledError])
+@pytest.mark.parametrize("where", ["prepare", "construct", "iterate", "allowed", "size", "close"])
+async def test_first_producer_failure(where, error_type):
+    error = error_type(where)
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    def fail(stage):
+        if where == stage:
+            raise error
+
+    async def setup(value):
+        fail("prepare")
+        return value
+
+    class Source:
+        def __aiter__(self):
+            self.index = 0
+            return self
+
+        async def __anext__(self):
+            self.index += 1
+            if self.index == 2:
+                fail("iterate")
+            if self.index > 2:
+                raise StopAsyncIteration
+            return self.index
+
+        async def aclose(self):
+            fail("close")
+            closing.set()
+            await release.wait()
+
+    def construct(*_):
+        fail("construct")
+        return Source()
+
+    def allowed(item):
+        if item == 2:
+            fail("allowed")
+        return True
+
+    def size(item):
+        if item == 2:
+            fail("size")
+        return 1
+
+    plan = InteractivePlan(setup, construct, size_of=size, max_concurrency=1)
+    limit = plan._limit()
+    out = []
+    async with plan.start(None, allowed) as run:
+        try:
+            if where in ("iterate", "allowed", "size"):
+                await asyncio.wait_for(closing.wait(), 2)
+                assert run.peak == run.peak_bytes == 1
+                assert limit.locked() and not run._task.done()
+            else:
+                await asyncio.sleep(0)
+            assert run.depth == run.current_bytes == 0
+            with pytest.raises(error_type) as caught:
+                await run.deliver(out.append)
+            assert caught.value is error
+            assert not await run.deliver(out.append)
+            assert not out
+        finally:
+            release.set()
+    assert not limit.locked()
+    assert run._task.cancelled() == (error_type is asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["abort", "aclose"])
+async def test_requested_cancellation_is_quiet(stop):
+    plan = InteractivePlan(prepare, stream, capacity=1, max_concurrency=1, size_of=lambda _: 1)
+    limit = plan._limit()
+    run = plan.start(3, allow)
+    await asyncio.sleep(0)
+    assert run.blocked == 1 and limit.locked()
+    if stop == "abort":
+        run.abort()
+    await run.aclose()
+    assert not await run.deliver(unexpected)
+    assert run.depth == run.current_bytes == 0
+    assert run._task.cancelled() and not limit.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout", "failure", "cleanup"),
+    [
+        (None, None, TimeoutError("source")),
+        (5.0, None, TimeoutError("source")),
+        (0.01, None, None),
+        (5.0, LookupError("stream"), TimeoutError("source")),
+        (5.0, LookupError("stream"), ValueError("cleanup")),
+    ],
+)
+async def test_close_deadline_and_failure_priority(timeout, failure, cleanup):
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if failure is not None:
+                raise failure
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            if cleanup is not None:
+                raise cleanup
+            await asyncio.Event().wait()
+
+    plan = InteractivePlan(prepare, lambda *_: Source(), close_timeout=timeout, max_concurrency=1)
+    limit = plan._limit()
+    async with asyncio.timeout(2), plan.start(None, allow) as run:
+        expected = failure if failure is not None else cleanup
+        if expected is not None:
+            with pytest.raises(type(expected)) as caught:
+                await run.deliver(unexpected)
+            assert caught.value is expected
+        assert not await run.deliver(unexpected)
+    assert run.close_timed_out is (cleanup is None)
+    assert run.depth == run.current_bytes == 0
+    assert not limit.locked()
