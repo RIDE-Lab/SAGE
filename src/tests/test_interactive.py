@@ -505,3 +505,50 @@ async def test_close_deadline_and_failure_priority(timeout, failure, cleanup):
     assert run.close_timed_out is (cleanup is None)
     assert run.depth == run.current_bytes == 0
     assert not limit.locked()
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("cancel_close", [False, True])
+def test_exit_survives_cleanup_without_reader(kind, cancel_close):
+    signal = kind()
+    loop = asyncio.new_event_loop()
+
+    class Source:
+        sent = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.sent:
+                raise signal
+            self.sent = True
+            return 1
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            if cancel_close:
+                raise asyncio.CancelledError
+
+    async def start():
+        plan = InteractivePlan(prepare, lambda *_: Source(), size_of=lambda _: 1, max_concurrency=1)
+        limit = plan._limit()
+        run = plan.start(None, allow)
+        await asyncio.sleep(0)
+        assert limit.locked()
+        await run.aclose()
+        return run, limit
+
+    task = loop.create_task(start())
+    try:
+        with pytest.raises(kind) as caught:
+            loop.run_until_complete(task)
+        assert caught.value is signal
+        run, limit = loop.run_until_complete(task)
+        assert run._task.exception() is signal
+        assert run.peak == run.peak_bytes == 1
+        assert run.depth == run.current_bytes == 0
+        assert not limit.locked()
+        assert not asyncio.all_tasks(loop)
+    finally:
+        loop.close()

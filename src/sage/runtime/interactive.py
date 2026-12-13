@@ -195,6 +195,7 @@ class InteractiveRun:
 
     async def _produce(self, plan: InteractivePlan, request: Any) -> None:
         limit = plan._limit()
+        pending_exit: KeyboardInterrupt | SystemExit | None = None
         acquired = False
         source = None
         try:
@@ -216,7 +217,10 @@ class InteractiveRun:
                     return
         except BaseException as exc:
             self._fail(exc)
-            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                pending_exit = exc
+                raise
+            if isinstance(exc, asyncio.CancelledError):
                 raise
         finally:
             try:
@@ -224,7 +228,11 @@ class InteractiveRun:
                     await self._close_source(source, plan.close_timeout)
             except BaseException as exc:
                 self._fail(exc)
-                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                # Let the original exit keep unwinding through the finally
+                # block, even if cleanup is cancelled or raises another exit.
+                if pending_exit is None and isinstance(
+                    exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)
+                ):
                     raise
             finally:
                 if acquired and limit is not None:
